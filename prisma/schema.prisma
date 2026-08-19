@@ -1,0 +1,470 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider          = "mysql"
+  url               = env("DATABASE_URL")
+  shadowDatabaseUrl = env("SHADOW_DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum Role {
+  ADMIN
+  MANAGER
+  SUPERVISOR
+  STAFF
+}
+
+enum ProductStatus {
+  ACTIVE
+  DISCONTINUED
+}
+
+// PIECE (default): the product's stock is a single quantity, exactly as
+// before this feature — zero behavior change for existing products.
+// CARTON: stock-in creates individual StockLot records (one per physical
+// carton, each with its own actual piece count — never a fixed
+// carton-to-piece conversion), and stock-out either removes whole selected
+// cartons or draws pieces FIFO across the oldest available lots.
+enum ProductTrackingMode {
+  PIECE
+  CARTON
+}
+
+enum StockLotStatus {
+  FULL
+  PARTIALLY_USED
+  EMPTY
+}
+
+// Which unit a given stock-in/out line was recorded in. Null on legacy rows
+// and on any line for a PIECE-tracked product (unchanged simple behavior).
+enum StockUnit {
+  PIECE
+  CARTON
+}
+
+enum StockAlertStatus {
+  NONE
+  LOW_STOCK
+  OUT_OF_STOCK
+}
+
+enum TransactionType {
+  STOCK_IN
+  STOCK_OUT
+  ADJUSTMENT
+}
+
+enum TransactionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  COMPLETED
+}
+
+enum AdjustmentType {
+  STOCK_IN
+  STOCK_OUT
+  DAMAGED
+  LOST
+  EXPIRED
+  CORRECTION
+  RETURN
+  TRANSFER
+  OTHER
+}
+
+enum NotificationType {
+  STOCK_IN
+  STOCK_OUT
+  ADJUSTMENT
+  APPROVAL_REQUEST
+  APPROVAL
+  REJECTION
+  LOW_STOCK
+  OUT_OF_STOCK
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+// ---------------------------------------------------------------------------
+// Users & Access Control
+// ---------------------------------------------------------------------------
+
+model User {
+  id                        String   @id @default(cuid())
+  name                      String
+  email                     String   @unique
+  password                  String
+  role                      Role     @default(STAFF)
+  isActive                  Boolean  @default(true)
+  receiveStockNotifications Boolean  @default(true)
+  otpEnabled                Boolean  @default(false) // require an email verification code as a second factor at login
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
+
+  productsCreated      Product[]           @relation("ProductCreatedBy")
+  stockLotsCreated     StockLot[]          @relation("StockLotCreatedBy")
+  transactionsPerformed StockTransaction[] @relation("TransactionPerformedBy")
+  transactionsApproved  StockTransaction[] @relation("TransactionApprovedBy")
+  transactionsSupervised StockTransaction[] @relation("TransactionSupervisor")
+  adjustmentsPerformed  StockAdjustment[]  @relation("AdjustmentPerformedBy")
+  adjustmentsApproved   StockAdjustment[]  @relation("AdjustmentApprovedBy")
+  adjustmentsSupervised StockAdjustment[]  @relation("AdjustmentSupervisor")
+  auditLogs             AuditLog[]
+  otpCodes              OtpCode[]
+
+  @@index([role])
+  @@map("users")
+}
+
+// Short-lived one-time codes sent by email, used as an optional per-user
+// second factor at login. A new row is created per send; only the most
+// recent unconsumed, unexpired row for a user+purpose is checked.
+model OtpCode {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  code       String
+  purpose    String    @default("LOGIN")
+  attempts   Int       @default(0)
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId, purpose, createdAt])
+  @@map("otp_codes")
+}
+
+// Per-role capability matrix, editable by Admin. Server-side authorization
+// reads from this table (or the seeded default) on every sensitive request.
+model RolePermission {
+  id                    String   @id @default(cuid())
+  role                  Role     @unique
+  canManageUsers        Boolean  @default(false)
+  canManageProducts     Boolean  @default(false)
+  canManageCategories   Boolean  @default(false)
+  canManageSuppliers    Boolean  @default(false)
+  canReceiveStock       Boolean  @default(false)
+  canRequestStockOut    Boolean  @default(false)
+  canStockOutDirectly   Boolean  @default(false) // bypasses approval workflow
+  canApproveStockOut    Boolean  @default(false)
+  canCreateAdjustments  Boolean  @default(false)
+  canApproveAdjustments Boolean  @default(false)
+  canViewReports        Boolean  @default(false)
+  canViewAuditLogs      Boolean  @default(false)
+  canManageSettings     Boolean  @default(false)
+  updatedAt             DateTime @updatedAt
+
+  @@map("role_permissions")
+}
+
+// ---------------------------------------------------------------------------
+// Catalog
+// ---------------------------------------------------------------------------
+
+model Category {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String?  @db.Text
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  products Product[]
+
+  @@map("categories")
+}
+
+model Supplier {
+  id            String   @id @default(cuid())
+  name          String
+  contactPerson String?
+  email         String?
+  phone         String?
+  address       String?  @db.Text
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  products          Product[]
+  stockTransactions StockTransaction[]
+
+  @@index([name])
+  @@map("suppliers")
+}
+
+model Product {
+  id               String            @id @default(cuid())
+  name             String
+  sku              String            @unique
+  categoryId       String?
+  category         Category?         @relation(fields: [categoryId], references: [id])
+  description      String?           @db.Text
+  supplierId       String?
+  supplier         Supplier?         @relation(fields: [supplierId], references: [id])
+  unit             String            @default("pcs") // display unit for a single piece, e.g. "pcs", "bottles"
+  imageUrl         String?
+  quantity         Int               @default(0)
+  minStockLevel    Int               @default(0)
+  maxStockLevel    Int?
+  status           ProductStatus     @default(ACTIVE)
+  lastAlertStatus  StockAlertStatus  @default(NONE)
+  trackingMode     ProductTrackingMode @default(PIECE)
+  createdById      String?
+  createdBy        User?             @relation("ProductCreatedBy", fields: [createdById], references: [id])
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  transactionItems StockTransactionItem[]
+  adjustments      StockAdjustment[]
+  stockLots        StockLot[]
+
+  @@index([categoryId])
+  @@index([supplierId])
+  @@index([status])
+  @@index([name])
+  @@map("products")
+}
+
+// ---------------------------------------------------------------------------
+// Stock Transactions (Stock-In / Stock-Out), each with 1..N line items
+// ---------------------------------------------------------------------------
+
+model StockTransaction {
+  id              String             @id @default(cuid())
+  referenceNumber String             @unique
+  type            TransactionType
+  status          TransactionStatus  @default(COMPLETED)
+
+  // Stock-in specific
+  supplierId      String?
+  supplier        Supplier?          @relation(fields: [supplierId], references: [id])
+  invoiceNumber   String?
+
+  // Stock-out specific
+  reason          String?
+  supervisorName  String?
+  supervisorId    String?
+  supervisor      User?              @relation("TransactionSupervisor", fields: [supervisorId], references: [id])
+
+  notes           String?            @db.Text
+
+  performedById   String
+  performedBy     User               @relation("TransactionPerformedBy", fields: [performedById], references: [id])
+
+  approvedById    String?
+  approvedBy      User?              @relation("TransactionApprovedBy", fields: [approvedById], references: [id])
+  approvedAt      DateTime?
+  rejectionReason String?            @db.Text
+
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  items           StockTransactionItem[]
+  notifications   NotificationRecord[]
+  stockLotsCreated   StockLot[]           @relation("StockLotSource")
+  lotAllocations     StockLotAllocation[] @relation("StockLotAllocationTransaction")
+
+  @@index([type])
+  @@index([status])
+  @@index([performedById])
+  @@index([supervisorId])
+  @@index([createdAt])
+  @@map("stock_transactions")
+}
+
+model StockTransactionItem {
+  id                String           @id @default(cuid())
+  transactionId     String
+  transaction       StockTransaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  productId         String
+  product           Product          @relation(fields: [productId], references: [id])
+  previousQuantity  Int
+  changeQuantity    Int // positive number; direction implied by transaction.type
+  newQuantity       Int
+  notes             String?          @db.Text
+  createdAt         DateTime         @default(now())
+
+  // Carton-tracking extension (both null for PIECE-tracked products and all
+  // pre-existing rows — behavior for those is completely unchanged).
+  unit              StockUnit?
+  selectedLotIds    Json?            // explicit carton IDs the user picked, for unit=CARTON stock-out lines
+
+  @@index([transactionId])
+  @@index([productId])
+  @@map("stock_transaction_items")
+}
+
+// ---------------------------------------------------------------------------
+// Carton / Stock-Lot Tracking
+//
+// A carton is an individual physical stock container with its own actual
+// piece count — never a fixed carton-to-piece conversion. 30 cartons might
+// hold 500 pieces each, or every carton in a delivery might hold a
+// different amount; both are just different sets of StockLot rows.
+// ---------------------------------------------------------------------------
+
+model StockLot {
+  id                   String           @id @default(cuid())
+  lotNumber            String           @unique // e.g. "CTN-000123"
+  productId            String
+  product              Product          @relation(fields: [productId], references: [id])
+  originalQuantity     Int
+  remainingQuantity    Int
+  status               StockLotStatus   @default(FULL)
+  stockInTransactionId String
+  stockInTransaction   StockTransaction @relation("StockLotSource", fields: [stockInTransactionId], references: [id])
+  createdById          String?
+  createdBy            User?            @relation("StockLotCreatedBy", fields: [createdById], references: [id])
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @updatedAt
+
+  allocations          StockLotAllocation[]
+
+  @@index([productId, status, createdAt])
+  @@index([stockInTransactionId])
+  @@map("stock_lots")
+}
+
+// Records exactly which cartons a stock-out transaction drew from, and how
+// many pieces were taken from each — the audit trail for section 10/11.
+model StockLotAllocation {
+  id            String           @id @default(cuid())
+  stockLotId    String
+  stockLot      StockLot         @relation(fields: [stockLotId], references: [id])
+  transactionId String
+  transaction   StockTransaction @relation("StockLotAllocationTransaction", fields: [transactionId], references: [id])
+  quantityTaken Int
+  createdAt     DateTime         @default(now())
+
+  @@index([stockLotId])
+  @@index([transactionId])
+  @@map("stock_lot_allocations")
+}
+
+// ---------------------------------------------------------------------------
+// Stock Adjustments (damaged / lost / expired / correction / return / etc.)
+// ---------------------------------------------------------------------------
+
+model StockAdjustment {
+  id               String             @id @default(cuid())
+  referenceNumber  String             @unique
+  productId        String
+  product          Product            @relation(fields: [productId], references: [id])
+  adjustmentType   AdjustmentType
+  previousQuantity Int
+  adjustmentQty    Int // signed: positive increases stock, negative decreases
+  newQuantity      Int
+  reason           String             @db.Text
+  status           TransactionStatus  @default(COMPLETED)
+
+  performedById    String
+  performedBy      User               @relation("AdjustmentPerformedBy", fields: [performedById], references: [id])
+
+  supervisorId     String?
+  supervisor       User?              @relation("AdjustmentSupervisor", fields: [supervisorId], references: [id])
+
+  approvedById     String?
+  approvedBy       User?              @relation("AdjustmentApprovedBy", fields: [approvedById], references: [id])
+  approvedAt       DateTime?
+  rejectionReason  String?            @db.Text
+
+  notes            String?            @db.Text
+  createdAt        DateTime           @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  notifications    NotificationRecord[]
+
+  @@index([productId])
+  @@index([adjustmentType])
+  @@index([status])
+  @@index([performedById])
+  @@index([createdAt])
+  @@map("stock_adjustments")
+}
+
+// ---------------------------------------------------------------------------
+// Audit Trail
+// ---------------------------------------------------------------------------
+
+model AuditLog {
+  id           String   @id @default(cuid())
+  userId       String?
+  user         User?    @relation(fields: [userId], references: [id])
+  userName     String
+  action       String
+  entityType   String
+  entityId     String?
+  previousValue Json?
+  newValue      Json?
+  ipAddress    String?
+  userAgent    String?  @db.Text
+  createdAt    DateTime @default(now())
+
+  @@index([userId])
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+model NotificationRecord {
+  id                 String              @id @default(cuid())
+  type               NotificationType
+  recipientEmail     String
+  subject            String
+  templateKey        String
+  payload            Json
+  status             NotificationStatus  @default(PENDING)
+  error              String?             @db.Text
+  attempts           Int                 @default(0)
+  sentAt             DateTime?
+
+  stockTransactionId String?
+  stockTransaction   StockTransaction?   @relation(fields: [stockTransactionId], references: [id])
+
+  stockAdjustmentId  String?
+  stockAdjustment    StockAdjustment?    @relation(fields: [stockAdjustmentId], references: [id])
+
+  productId          String?
+
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  @@index([type])
+  @@index([status])
+  @@index([stockTransactionId])
+  @@index([createdAt])
+  @@map("notification_records")
+}
+
+// Global, admin-editable settings (company name, notification toggles, etc.)
+model SystemSetting {
+  key       String   @id
+  value     String   @db.Text
+  updatedAt DateTime @updatedAt
+
+  @@map("system_settings")
+}
+
+// Atomic per-prefix counters for human-readable reference numbers
+// (e.g. SO-000123). Incremented inside the same DB transaction as the
+// record it names, so numbers never collide or skip under concurrency.
+model ReferenceCounter {
+  prefix String @id
+  value  Int    @default(0)
+
+  @@map("reference_counters")
+}
